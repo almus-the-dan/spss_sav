@@ -296,9 +296,8 @@ mod tests {
     /// Reads the numeric units of a row back as numbers, so assertions
     /// read as values rather than as bit patterns.
     fn numbers(row: &[u8]) -> Vec<f64> {
-        row.chunks_exact(DATA_UNIT_LEN)
-            .map(|unit| f64::from_le_bytes(unit.try_into().expect("eight bytes")))
-            .collect()
+        let (units, _remainder) = row.as_chunks::<DATA_UNIT_LEN>();
+        units.iter().copied().map(f64::from_le_bytes).collect()
     }
 
     /// Drives the decoder over an in-memory command stream.

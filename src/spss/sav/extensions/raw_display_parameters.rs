@@ -134,12 +134,15 @@ fn parse(
         return Err(error);
     }
     debug_assert_eq!(payload.len() % 4, 0);
-    let values: Vec<u32> = payload
-        .chunks_exact(4)
-        .map(|chunk| {
-            let bytes: [u8; 4] = chunk.try_into().expect("chunks_exact yields 4-byte slices");
-            byte_order.read_u32(bytes)
-        })
+    // `as_chunks` hands back `[u8; 4]` rather than a slice, which is
+    // exactly what `read_u32` wants -- so there is no fallible
+    // conversion to justify. The remainder is empty by the assertion
+    // above, and a payload that somehow carried a stray byte would drop
+    // it here just as `chunks_exact` did.
+    let (words, _remainder) = payload.as_chunks::<4>();
+    let values: Vec<u32> = words
+        .iter()
+        .map(|bytes| byte_order.read_u32(*bytes))
         .collect();
     let record = RawDisplayParameters::builder().add_values(values).build();
     Ok(record)
