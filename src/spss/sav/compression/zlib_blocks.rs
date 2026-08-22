@@ -73,7 +73,15 @@ pub(crate) struct ZlibBlocks {
     header: Option<ZsavHeader>,
     /// Inflate state for the block currently being read. Reset at each
     /// block boundary, which is the only thing a boundary means here.
-    decompress: Decompress,
+    ///
+    /// Boxed because the `zlib-rs` backend keeps its state inline, at
+    /// 144 bytes against `miniz_oxide`'s 24. Held directly, that made
+    /// `RowSource`'s zlib variant an order of magnitude larger than its
+    /// bytecode one, so every reader paid the difference whichever
+    /// compression it opened. One pointer hop per refill is free next to
+    /// the inflate call it guards, and this struct already holds its two
+    /// buffers on the heap.
+    decompress: Box<Decompress>,
     /// Compressed bytes read ahead of what the current block consumed.
     ///
     /// A block's compressed length is only recorded in the trailer, so
@@ -99,7 +107,7 @@ impl ZlibBlocks {
         Self {
             byte_order,
             header: None,
-            decompress: Decompress::new(true),
+            decompress: Box::new(Decompress::new(true)),
             input: Vec::new(),
             input_position: 0,
             // Capacity is what bounds a single inflate call, so it has
