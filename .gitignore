@@ -33,5 +33,9 @@ Cargo.lock
 # Bench files
 benches/data
 
+# Generated profiling data. The .sps generators in profile/ are tracked;
+# the multi-hundred-MB .sav files they produce are not.
+profile/data
+
 # Vendor sources kept for reference but never committed
 /tmp

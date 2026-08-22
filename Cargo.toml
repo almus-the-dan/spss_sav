@@ -11,9 +11,9 @@ exclude = [
     "precommit-check.ps1",
     "profile.sh",
     "profile.ps1",
+    "profile/",
     ".github/",
     "plans/",
-    "benches/data/",
 ]
 keywords = ["spss", "sav", "zsav", "data", "statistics"]
 categories = ["parser-implementations", "encoding", "science"]
@@ -27,6 +27,16 @@ ibm_hfp = "0.1.0"
 tokio = { version = "1", features = ["io-util", "fs"], optional = true }
 unicode-normalization = "0.1.25"
 vax-floating = "0.2.0"
+
+[dev-dependencies]
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+
+# Release speed with enough symbols for a sampling profiler to attribute
+# frames. `debug = 1` is line tables without full debug info.
+[profile.profiling]
+inherits = "release"
+debug = 1
 
 [features]
 chrono = ["dep:chrono"]
