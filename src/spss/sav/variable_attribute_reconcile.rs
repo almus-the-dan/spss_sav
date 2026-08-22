@@ -1,6 +1,7 @@
 //! Collapsing indexed attribute names into array-valued attributes.
 
 use crate::spss::sav::extensions::variable_attribute_entry::VariableAttributeEntry;
+use crate::spss::sav::identifier_fold;
 use crate::spss::sav::variable_attribute::VariableAttribute;
 
 /// Splits `fred[2]` into `("fred", Some(2))`, leaving an unindexed name
@@ -60,7 +61,7 @@ pub(crate) fn collapse(entries: &[VariableAttributeEntry]) -> Vec<VariableAttrib
         // lookup would rule out.
         let position = if let Some(found) = groups
             .iter()
-            .position(|group| group.name.eq_ignore_ascii_case(base))
+            .position(|group| identifier_fold::matches(&group.name, base))
         {
             found
         } else {

@@ -54,8 +54,12 @@ pub mod float_format;
 mod header_format;
 /// Pure parse helpers for the SAV file header.
 mod header_parse;
+/// Case-insensitive matching of SPSS identifiers.
+mod identifier_fold;
 /// A single data record decoded on demand.
 pub mod lazy_sav_record;
+/// Resolving a very long string's missing values across subtypes 13 and 22.
+mod long_name_index;
 /// Measurement level of a SAV variable.
 pub mod measurement_level;
 /// Turning wire-level missing-value bytes into a typed specification.

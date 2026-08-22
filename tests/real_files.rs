@@ -79,6 +79,11 @@ const ENCODING_WINDOWS_1252: &str = concat!(
     "/tests/fixtures/encoding_windows1252.sav"
 );
 
+const UNICODE_NAMES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/unicode_names.sav"
+);
+
 /// Reads every dictionary record from `path`, asserting the header
 /// along the way, and returns the records.
 fn read_dictionary(path: &str) -> Vec<DictionaryRecord> {
@@ -1457,4 +1462,80 @@ fn the_values_only_path_leaves_missing_tagging_intact() {
     for (row, expected) in rows.iter().zip(COMPRESSION_ROWS) {
         assert_eq!(row.as_slice(), expected.as_slice());
     }
+}
+
+/// Non-ASCII variable names must match case-insensitively, because SPSS
+/// derives the 8-byte short name by *Unicode* uppercasing the long one.
+///
+/// This is not an exotic-input concern. The short names PSPP wrote here
+/// are `GRÜN` and `STRASSE`, which are the names this crate reports from
+/// `short_name()`. So under ASCII-only folding a caller could not look
+/// a variable up by a name the crate had just handed them, and the miss
+/// was silent.
+#[test]
+fn variables_are_found_by_their_unicode_names() {
+    let reader = record_reader(UNICODE_NAMES);
+    let schema = reader.schema();
+
+    // Subtype 13 attached, so the long names are the reported names.
+    let names: Vec<&str> = schema
+        .variables()
+        .iter()
+        .map(SavVariable::full_name)
+        .collect();
+    assert_eq!(names, ["grün", "straße", "café", "cafe"]);
+
+    // `straße` is the load-bearing one: uppercasing it is full case
+    // mapping, so the short name is 7 characters rather than 6.
+    let short_names: Vec<&str> = schema
+        .variables()
+        .iter()
+        .map(SavVariable::short_name)
+        .collect();
+    assert_eq!(short_names, ["GRÜN", "STRASSE", "CAFÉ", "CAFE"]);
+
+    // The regression: a variable is findable by the short name this
+    // crate itself reports.
+    for variable in schema.variables() {
+        let found = schema.variable_by_name(variable.short_name());
+        assert_eq!(
+            found.map(SavVariable::full_name),
+            Some(variable.full_name()),
+            "{:?} not found by its own short name {:?}",
+            variable.full_name(),
+            variable.short_name(),
+        );
+    }
+
+    // Subtype 13 attached to the right variable, not merely to some
+    // variable, which the labels distinguish.
+    assert_eq!(
+        schema.variable_by_name("GRÜN").and_then(SavVariable::label),
+        Some("umlaut name")
+    );
+    assert_eq!(
+        schema
+            .variable_by_name("STRASSE")
+            .and_then(SavVariable::label),
+        Some("eszett name")
+    );
+
+    // Caseless, not accent-insensitive: `café` and `cafe` stay two
+    // variables, and each resolves to itself.
+    assert_eq!(
+        schema.variable_by_name("CAFÉ").map(SavVariable::index),
+        schema.variable_by_name("café").map(SavVariable::index),
+    );
+    assert_ne!(
+        schema.variable_by_name("café").map(SavVariable::index),
+        schema.variable_by_name("cafe").map(SavVariable::index),
+    );
+
+    // A name that fails only under full case folding, and one that
+    // differs only by normalization form.
+    assert!(schema.variable_by_name("Straße").is_some());
+    assert!(schema.variable_by_name("cafe\u{301}").is_some());
+    assert!(schema.variable_by_name("CAFE\u{301}").is_some());
+
+    assert!(reader.warnings().is_empty(), "{:?}", reader.warnings());
 }

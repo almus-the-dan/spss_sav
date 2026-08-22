@@ -1,5 +1,7 @@
 //! Everything the record reader needs to decode a data row.
 
+use std::collections::HashMap;
+
 use encoding_rs::Encoding;
 
 use crate::spss::sav::byte_order::ByteOrder;
@@ -11,6 +13,8 @@ use crate::spss::sav::extensions::long_missing_values::LongMissingValues;
 use crate::spss::sav::extensions::long_variable_names::LongVariableNames;
 use crate::spss::sav::extensions::very_long_strings::VeryLongStrings;
 use crate::spss::sav::float_encoding::FloatEncoding;
+use crate::spss::sav::identifier_fold;
+use crate::spss::sav::long_name_index::LongNameIndex;
 use crate::spss::sav::missing_value_reconcile;
 use crate::spss::sav::missing_value_specification::MissingValueSpecification;
 use crate::spss::sav::raw_missing_values::RawMissingValues;
@@ -257,7 +261,9 @@ impl DataLayoutBuilder {
     ) -> DataLayout {
         let spans = self.resolve_spans(warnings);
         let sentinels = self.resolve_sentinels(header);
-        let variables = self.resolve_variables(&spans, header.float_encoding(), &sentinels);
+        let long_names = LongNameIndex::build(&self.long_names, &self.long_missing_values);
+        let variables =
+            self.resolve_variables(&spans, header.float_encoding(), &sentinels, &long_names);
         let case_count = self.resolve_case_count(header, warnings);
 
         DataLayout {
@@ -310,8 +316,11 @@ impl DataLayoutBuilder {
     /// infallible.
     fn claim_segments(&self, warnings: &mut Vec<SavWarning>) -> Vec<Option<u16>> {
         let mut claimed: Vec<Option<u16>> = vec![None; self.segments.len()];
+        let by_short_name = self.segments_by_short_name();
         for (short_name, declared_width) in &self.very_long_strings {
-            let Some(start) = self.segment_index_of(short_name) else {
+            let folded = identifier_fold::fold(short_name);
+            let start = by_short_name.get(&folded).copied();
+            let Some(start) = start else {
                 let warning = SavWarning::UnknownVariableInExtension {
                     subtype: ExtensionSubtype::VeryLongStrings,
                     name: short_name.clone(),
@@ -335,12 +344,22 @@ impl DataLayoutBuilder {
         claimed
     }
 
-    /// The segment declaring `short_name`, matched case-insensitively.
-    /// Subtype 14 spells short names in upper case while the type-2 records may not.
-    fn segment_index_of(&self, short_name: &str) -> Option<usize> {
-        self.segments
-            .iter()
-            .position(|segment| segment.short_name.eq_ignore_ascii_case(short_name))
+    /// Every segment's short name, folded, to its index.
+    ///
+    /// Matching has to be case-insensitive because subtype 14 spells
+    /// short names in upper case while the type-2 records may not, and
+    /// SPSS uppercases with Unicode rules — a variable named `straße`
+    /// has the short name `STRASSE`. Folded into a map rather than
+    /// rescanned per subtype-14 entry, since both sides grow with the
+    /// variable count. The first segment wins on a duplicate name, which
+    /// is what the scan this replaced did.
+    fn segments_by_short_name(&self) -> HashMap<String, usize> {
+        let mut by_short_name = HashMap::with_capacity(self.segments.len());
+        for (index, segment) in self.segments.iter().enumerate() {
+            let folded = identifier_fold::fold(&segment.short_name);
+            by_short_name.entry(folded).or_insert(index);
+        }
+        by_short_name
     }
 
     /// Whether the segments starting at `start` are exactly what a
@@ -377,10 +396,12 @@ impl DataLayoutBuilder {
         span: &Span,
         encoding: FloatEncoding,
         sentinels: &FloatSentinels,
+        long_names: &LongNameIndex<'_>,
     ) -> VariableLayout {
         let owned = &self.segments[span.start..span.start + span.len];
         let segments = owned.iter().map(|segment| segment.layout).collect();
-        let missing = self.resolve_missing(owned, span.variable_type, encoding, sentinels);
+        let missing =
+            Self::resolve_missing(owned, span.variable_type, encoding, sentinels, long_names);
         VariableLayout::new(span.variable_type, segments, missing)
     }
 
@@ -395,34 +416,19 @@ impl DataLayoutBuilder {
     /// found here; the schema builder warns about it, and warning twice
     /// for one record would be noise.
     fn resolve_missing(
-        &self,
         segments: &[Segment],
         variable_type: VariableType,
         encoding: FloatEncoding,
         sentinels: &FloatSentinels,
+        long_names: &LongNameIndex<'_>,
     ) -> MissingValueSpecification {
         let Some(primary) = segments.first() else {
             return MissingValueSpecification::None;
         };
-        if let Some(values) = self.long_missing_values_for(&primary.short_name) {
+        if let Some(values) = long_names.missing_values_for(&primary.short_name) {
             return MissingValueSpecification::String(values);
         }
         missing_value_reconcile::decode(&primary.missing, variable_type, encoding, sentinels)
-    }
-
-    /// Subtype 22's values for the variable whose *short* name is
-    /// `short_name`, translating through subtype 13 because the two
-    /// records key by different names.
-    fn long_missing_values_for(&self, short_name: &str) -> Option<Vec<Box<[u8]>>> {
-        let long_name = self
-            .long_names
-            .iter()
-            .find(|(short, _)| short.eq_ignore_ascii_case(short_name))
-            .map_or(short_name, |(_, long)| long.as_str());
-        self.long_missing_values
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(long_name))
-            .map(|(_, values)| values.clone())
     }
 
     fn resolve_variables(
@@ -430,10 +436,11 @@ impl DataLayoutBuilder {
         spans: &[Span],
         encoding: FloatEncoding,
         sentinels: &FloatSentinels,
+        long_names: &LongNameIndex<'_>,
     ) -> Vec<VariableLayout> {
         spans
             .iter()
-            .map(|span| self.variable_layout(span, encoding, sentinels))
+            .map(|span| self.variable_layout(span, encoding, sentinels, long_names))
             .collect()
     }
 

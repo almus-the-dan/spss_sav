@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use crate::spss::sav::extensions::variable_display::VariableDisplay;
+use crate::spss::sav::identifier_fold;
 use crate::spss::sav::missing_value_specification::MissingValueSpecification;
 use crate::spss::sav::sav_format::SavFormat;
 use crate::spss::sav::value_label_set::ValueLabelSet;
@@ -151,14 +152,15 @@ impl SavVariable {
     /// identifier, and identifiers are not case-sensitive, so two
     /// attributes cannot differ by case alone.
     ///
-    /// ASCII-only, with the same shortfall and the same miss-rather-
-    /// than-mismatch behavior described on
-    /// [`SavSchema::variable_index`](crate::spss::sav::sav_schema::SavSchema::variable_index).
+    /// Case-insensitivity is full Unicode, under the same rule
+    /// [`SavSchema::variable_index`](crate::spss::sav::sav_schema::SavSchema::variable_index)
+    /// documents. A variable carries few attributes, so this scans and
+    /// compares rather than keying a map.
     #[must_use]
     pub fn attribute(&self, name: &str) -> Option<&VariableAttribute> {
         self.attributes
             .iter()
-            .find(|attribute| attribute.name().eq_ignore_ascii_case(name))
+            .find(|attribute| identifier_fold::matches(attribute.name(), name))
     }
 
     /// 0-based index of this variable in the schema.

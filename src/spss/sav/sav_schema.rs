@@ -43,7 +43,7 @@ use crate::spss::sav::value_label_set::ValueLabelSet;
 use crate::spss::sav::value_label_value::ValueLabelValue;
 use crate::spss::sav::variable_attribute::VariableAttribute;
 use crate::spss::sav::variable_type::VariableType;
-use crate::spss::sav::{missing_value_reconcile, variable_attribute_reconcile};
+use crate::spss::sav::{identifier_fold, missing_value_reconcile, variable_attribute_reconcile};
 
 /// The set of variables in a SAV file, in declaration order.
 ///
@@ -72,11 +72,27 @@ pub struct SavSchema {
     /// Index into `variables` of the weight variable, if the file
     /// declared one that resolves.
     weight: Option<usize>,
+    /// Every variable's full name, folded by
+    /// [`identifier_fold::fold`], to its index. Built once so that
+    /// `variable_index` folds only the query rather than every
+    /// candidate on every call.
+    by_folded_name: HashMap<String, usize>,
 }
 
 impl SavSchema {
     pub(crate) fn new(variables: Vec<SavVariable>, weight: Option<usize>) -> Self {
-        Self { variables, weight }
+        let mut by_folded_name = HashMap::with_capacity(variables.len());
+        for (index, variable) in variables.iter().enumerate() {
+            // First declaration wins, so a file that names two
+            // variables the same resolves the way a scan would.
+            let folded = identifier_fold::fold(variable.full_name());
+            by_folded_name.entry(folded).or_insert(index);
+        }
+        Self {
+            variables,
+            weight,
+            by_folded_name,
+        }
     }
 
     /// All variables in declaration order.
@@ -114,21 +130,30 @@ impl SavSchema {
     ///
     /// # Non-ASCII names
     ///
-    /// Case-insensitivity is **ASCII-only**, so `GRÜN` does not find
-    /// `grün`. SPSS compares identifiers with full Unicode caseless
-    /// matching over compatibility-normalized forms, under which
-    /// `straße` and `STRASSE` are one name and so are the NFC and NFD
-    /// spellings of `café`. Matching that needs Unicode case-folding
-    /// and normalization tables this crate does not currently carry.
+    /// Case-insensitivity is full Unicode, not ASCII-only: `GRÜN` finds
+    /// `grün`, `STRASSE` finds `straße`, and the NFC and NFD spellings
+    /// of `café` find each other. That matters for more than exotic
+    /// input. SPSS derives a variable's short name by Unicode
+    /// uppercasing, so `grün` is stored with the short name `GRÜN`, and
+    /// looking a variable up by the short name this crate reports has to
+    /// work. `café` and `cafe` remain two names, because the rule is
+    /// caseless rather than accent-insensitive.
     ///
-    /// The shortfall can only ever *miss* a match, never return the
-    /// wrong variable, so a lookup that should have hit comes back
-    /// `None` rather than resolving to a neighbour.
+    /// The rule is Unicode UAX #21 *compatibility caseless matching*,
+    /// the same one SPSS and PSPP apply to identifiers. It is
+    /// locale-independent, so `ıd` and `ID` stay distinct rather than
+    /// colliding under Turkish rules. Exact agreement with a given PSPP
+    /// build is not guaranteed, since both sides depend on the Unicode
+    /// tables they were compiled against.
+    ///
+    /// # Cost
+    ///
+    /// O(1). Names are folded once when the schema is built, so a
+    /// lookup folds only `name`.
     #[must_use]
     pub fn variable_index(&self, name: &str) -> Option<usize> {
-        self.variables
-            .iter()
-            .position(|variable| variable.full_name().eq_ignore_ascii_case(name))
+        let folded = identifier_fold::fold(name);
+        self.by_folded_name.get(&folded).copied()
     }
 
     /// The variable named `name`, or `None` when the schema holds no
@@ -310,18 +335,27 @@ impl SavSchemaBuilder {
     }
 
     /// Patches long names on, keyed by short name.
+    ///
+    /// The short names are folded once into a map rather than rescanned
+    /// per subtype-13 entry: both sides are the whole variable set, so a
+    /// scan would fold every short name once per entry.
     fn apply_long_names(
         &self,
         builders: &mut [SavVariableBuilder],
         starts: &[usize],
         warnings: &mut Vec<SavWarning>,
     ) {
+        let mut by_short_name: HashMap<String, usize> = HashMap::with_capacity(starts.len());
+        for (index, &start) in starts.iter().enumerate() {
+            let segment = &self.segments[start];
+            let short_name = segment.short_name();
+            let folded = identifier_fold::fold(short_name);
+            by_short_name.entry(folded).or_insert(index);
+        }
+
         for (short_name, long_name) in &self.long_names {
-            let found = starts.iter().position(|&start| {
-                self.segments[start]
-                    .short_name()
-                    .eq_ignore_ascii_case(short_name)
-            });
+            let folded = identifier_fold::fold(short_name);
+            let found = by_short_name.get(&folded).copied();
             let Some(index) = found else {
                 let warning = unknown_variable(ExtensionSubtype::LongVariableNames, short_name);
                 warnings.push(warning);
@@ -514,15 +548,15 @@ impl NameIndex {
         for (index, builder) in builders.iter().enumerate() {
             // First declaration wins, so a duplicated name resolves the
             // way a sequential scan would.
-            by_name
-                .entry(builder.full_name().to_ascii_lowercase())
-                .or_insert(index);
+            let folded = identifier_fold::fold(builder.full_name());
+            by_name.entry(folded).or_insert(index);
         }
         Self { by_name }
     }
 
     fn lookup(&self, name: &str) -> Option<usize> {
-        self.by_name.get(&name.to_ascii_lowercase()).copied()
+        let folded = identifier_fold::fold(name);
+        self.by_name.get(&folded).copied()
     }
 }
 
