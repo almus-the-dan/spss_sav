@@ -128,16 +128,7 @@ impl<R: Read> ReaderState<R> {
     /// buffer, which is what lets the record reader reuse one row
     /// allocation for the whole file.
     pub fn read_into(&mut self, buffer: &mut [u8], section: Section) -> Result<bool> {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            match self.reader.read(&mut buffer[filled..]) {
-                Ok(0) => break,
-                Ok(read) => filled += read,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(SavError::io(section, e)),
-            }
-        }
-        self.advance(filled, section)?;
+        let filled = self.read_available(buffer, section)?;
         if filled == 0 {
             return Ok(false);
         }
@@ -149,6 +140,38 @@ impl<R: Read> ReaderState<R> {
             return Err(SavError::format(section, self.position, kind));
         }
         Ok(true)
+    }
+
+    /// Reads up to `buffer.len()` bytes, reporting how many arrived.
+    ///
+    /// The difference from [`read_into`](Self::read_into) is who decides
+    /// what a short read means. That one treats any shortfall as
+    /// truncation, which is right when the caller asked for a single
+    /// indivisible thing. This one hands the count back instead, for the
+    /// caller that asked for *several* things at once and has to work out
+    /// which of them arrived whole.
+    ///
+    /// The bytecode decoder is that caller: a command group names up to
+    /// eight verbatim payloads laid out contiguously after it, so it
+    /// reads a whole run in one call. A run that comes up short still has
+    /// to be reported the way a unit-at-a-time reader would. A payload
+    /// cut mid-unit is a different complaint from one that never started
+    /// — and the byte count is what lets it tell those apart.
+    ///
+    /// The position advances by what was read, so a caller that stops
+    /// short leaves no gap.
+    pub fn read_available(&mut self, buffer: &mut [u8], section: Section) -> Result<usize> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match self.reader.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(SavError::io(section, e)),
+            }
+        }
+        self.advance(filled, section)?;
+        Ok(filled)
     }
 
     /// Reads exactly `N` bytes into a stack-allocated array.

@@ -112,16 +112,16 @@ impl BytecodeDecoder {
                     return Ok(false);
                 }
                 COMMAND_VERBATIM => {
-                    // The payload comes from the *stream*, not the file:
-                    // under ZSAV the two are different things, and taking
-                    // it from the file would read compressed bytes.
-                    let Some(unit) = source.next_unit(state)? else {
-                        self.finished = true;
-                        return Err(truncated_row(state, coding, row));
-                    };
-                    row.extend_from_slice(&unit);
+                    self.copy_verbatim_run(source, state, coding, row)?;
                 }
-                COMMAND_ALL_SPACES => row.extend_from_slice(&EIGHT_SPACES),
+                COMMAND_ALL_SPACES => {
+                    // One memset for the whole run. String cells are
+                    // space-padded to their declared width, so runs here
+                    // are the common shape rather than a lucky case.
+                    let run = self.run_of(COMMAND_ALL_SPACES, remaining_units(coding, row));
+                    self.consumed += run - 1;
+                    row.resize(row.len() + run * DATA_UNIT_LEN, EIGHT_SPACES[0]);
+                }
                 COMMAND_SYSTEM_MISSING => row.extend_from_slice(&coding.system_missing()),
                 code => {
                     let value = f64::from(code) - coding.bias();
@@ -130,6 +130,62 @@ impl BytecodeDecoder {
             }
         }
         Ok(true)
+    }
+
+    /// Copies a run of verbatim payloads straight into `row`.
+    ///
+    /// The payloads a group refers to are laid out contiguously *after*
+    /// the group, so consecutive `253` commands name consecutive bytes of
+    /// the stream — and those bytes are already exactly what the row
+    /// wants, in order. So the run is one read into the row buffer
+    /// rather than one read and one copy per eight bytes.
+    ///
+    /// The run stops at the row's end even when the commands continue:
+    /// a group straddles rows, and payloads past the boundary belong to
+    /// the next one.
+    fn copy_verbatim_run<R: Read, S: DataUnitSource<R>>(
+        &mut self,
+        source: &mut S,
+        state: &mut ReaderState<R>,
+        coding: RowCoding,
+        row: &mut Vec<u8>,
+    ) -> Result<()> {
+        let run = self.run_of(COMMAND_VERBATIM, remaining_units(coding, row));
+        let start = row.len();
+        let want = run * DATA_UNIT_LEN;
+        row.resize(start + want, 0);
+        let filled = source.next_units(state, &mut row[start..])?;
+
+        // Keep only whole units: half a payload is not a value.
+        let whole = filled - filled % DATA_UNIT_LEN;
+        row.truncate(start + whole);
+        // A command is only spent once its payload has arrived. The
+        // first was consumed by `next_command` before we got here.
+        self.consumed += (whole / DATA_UNIT_LEN).saturating_sub(1);
+
+        if filled == want {
+            return Ok(());
+        }
+        self.finished = true;
+        if filled == whole {
+            // The run ended on a unit boundary, so the stream simply
+            // stopped where a payload should have begun — which reads as
+            // a row that never finished.
+            return Err(truncated_row(state, coding, row));
+        }
+        // A payload cut mid-unit is its own complaint, and a more
+        // specific one than the row's length.
+        Err(truncated_unit(state, filled - whole))
+    }
+
+    /// How many consecutive `command`s the group holds from here,
+    /// counting the one already consumed, capped at `limit`.
+    fn run_of(&self, command: u8, limit: usize) -> usize {
+        let mut run = 1;
+        while run < limit && self.group.get(self.consumed + run - 1) == Some(&command) {
+            run += 1;
+        }
+        run
     }
 
     /// The next command byte, fetching a fresh group when the current
@@ -145,9 +201,14 @@ impl BytecodeDecoder {
         state: &mut ReaderState<R>,
     ) -> Result<Option<u8>> {
         if self.consumed == COMMAND_GROUP_LEN {
-            let Some(group) = source.next_unit(state)? else {
+            let mut group = [COMMAND_PADDING; COMMAND_GROUP_LEN];
+            let filled = source.next_units(state, &mut group)?;
+            if filled == 0 {
                 return Ok(None);
-            };
+            }
+            if filled < COMMAND_GROUP_LEN {
+                return Err(truncated_unit(state, filled));
+            }
             self.group = group;
             self.consumed = 0;
         }
@@ -155,6 +216,23 @@ impl BytecodeDecoder {
         self.consumed += 1;
         Ok(Some(command))
     }
+}
+
+/// Units of `row` still to produce before it is full.
+///
+/// Exact rather than rounded: a row is a whole number of units and every
+/// command emits one, which `fill_row` asserts on entry.
+fn remaining_units(coding: RowCoding, row: &[u8]) -> usize {
+    (coding.row_len() - row.len()) / DATA_UNIT_LEN
+}
+
+/// The error for a unit the stream began but did not finish.
+fn truncated_unit<R>(state: &ReaderState<R>, actual: usize) -> SavError {
+    let kind = FormatErrorKind::Truncated {
+        expected: DATA_UNIT_LEN as u64,
+        actual: as_u64(actual),
+    };
+    SavError::format(Section::Records, state.position(), kind)
 }
 
 /// The error for a command stream that ran out partway through a row.
@@ -351,6 +429,107 @@ mod tests {
                 &2.0_f64.to_le_bytes(),
             ],
         );
+    }
+
+    /// A run of verbatim commands is fetched in one read, so the run has
+    /// to stop at the row's end even though the commands continue —
+    /// payloads past the boundary belong to the next row.
+    ///
+    /// Eight consecutive `253`s against two-unit rows means the run is
+    /// clamped to two, four times over. Getting the clamp wrong
+    /// misassigns payloads across rows, which no other test would catch
+    /// because every payload is still consumed exactly once.
+    #[test]
+    fn a_verbatim_run_is_clamped_to_the_row_boundary() {
+        let mut stream = vec![COMMAND_VERBATIM; COMMAND_GROUP_LEN];
+        for payload in [
+            b"aaaaaaaa",
+            b"bbbbbbbb",
+            b"cccccccc",
+            b"dddddddd",
+            b"eeeeeeee",
+            b"ffffffff",
+            b"gggggggg",
+            b"hhhhhhhh",
+        ] {
+            stream.extend_from_slice(payload);
+        }
+
+        let rows = Harness::new(stream).rows(coding(2));
+        let joined: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            joined,
+            [
+                b"aaaaaaaabbbbbbbb".as_slice(),
+                b"ccccccccdddddddd".as_slice(),
+                b"eeeeeeeeffffffff".as_slice(),
+                b"gggggggghhhhhhhh".as_slice(),
+            ],
+        );
+    }
+
+    /// A whole row of verbatim payloads in one read, which is the case
+    /// the batching exists for: long string cells are runs of `253`.
+    #[test]
+    fn a_verbatim_run_filling_a_whole_row_reads_as_one_block() {
+        // One distinct fill byte per command, so a payload landing in the
+        // wrong place would be visible rather than self-consistent.
+        let fills = b"01234567";
+        assert_eq!(fills.len(), COMMAND_GROUP_LEN);
+        let mut stream = vec![COMMAND_VERBATIM; COMMAND_GROUP_LEN];
+        for fill in *fills {
+            stream.extend_from_slice(&[fill; DATA_UNIT_LEN]);
+        }
+
+        let rows = Harness::new(stream).rows(coding(COMMAND_GROUP_LEN));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0],
+            b"0000000011111111222222223333333344444444555555556666666677777777"
+        );
+    }
+
+    /// A run stops at the first command that is not part of it, so an
+    /// interruption splits one batch into two and the payload order has
+    /// to survive that.
+    #[test]
+    fn a_verbatim_run_stops_at_an_interrupting_command() {
+        let mut stream = vec![
+            COMMAND_VERBATIM,
+            COMMAND_VERBATIM,
+            COMMAND_ALL_SPACES,
+            COMMAND_VERBATIM,
+            COMMAND_PADDING,
+            COMMAND_PADDING,
+            COMMAND_PADDING,
+            COMMAND_PADDING,
+        ];
+        stream.extend_from_slice(b"one     ");
+        stream.extend_from_slice(b"two     ");
+        stream.extend_from_slice(b"three   ");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"one     ");
+        expected.extend_from_slice(b"two     ");
+        expected.extend_from_slice(&EIGHT_SPACES);
+        expected.extend_from_slice(b"three   ");
+
+        let rows = Harness::new(stream).rows(coding(4));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], expected);
+    }
+
+    /// Space runs are filled with one memset, and are clamped at the row
+    /// boundary the same way verbatim runs are.
+    #[test]
+    fn a_space_run_is_clamped_to_the_row_boundary() {
+        let stream = vec![COMMAND_ALL_SPACES; 2 * COMMAND_GROUP_LEN];
+
+        let rows = Harness::new(stream).rows(coding(4));
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert_eq!(row, &vec![b' '; 4 * DATA_UNIT_LEN]);
+        }
     }
 
     /// Padding emits nothing, and a stream that ends on it ends cleanly:

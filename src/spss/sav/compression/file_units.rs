@@ -16,18 +16,19 @@ use crate::spss::sav::segment_layout::DATA_UNIT_LEN;
 pub(crate) struct FileUnits;
 
 impl<R: Read> DataUnitSource<R> for FileUnits {
-    /// Reads the next eight bytes, or reports the stream exhausted.
+    /// Reads straight into the caller's buffer, one call per run.
     ///
-    /// The command stream is a whole number of units, so a file that
-    /// stops *within* one is truncated rather than finished — which is
-    /// exactly the distinction
-    /// [`read_into`](ReaderState::read_into) draws.
-    fn next_unit(&mut self, state: &mut ReaderState<R>) -> Result<Option<[u8; DATA_UNIT_LEN]>> {
-        let mut unit = [0_u8; DATA_UNIT_LEN];
-        if state.read_into(&mut unit, Section::Records)? {
-            Ok(Some(unit))
-        } else {
-            Ok(None)
-        }
+    /// This is the whole of the `$FL2` case: the data section *is* the
+    /// command stream, so a run of units is one contiguous read. The
+    /// short-fill count goes back untouched for the decoder to interpret
+    /// — a file that stops *within* a unit is truncated rather than
+    /// finished, and only the decoder can tell those apart.
+    fn next_units(&mut self, state: &mut ReaderState<R>, out: &mut [u8]) -> Result<usize> {
+        debug_assert_eq!(
+            out.len() % DATA_UNIT_LEN,
+            0,
+            "the command stream is a whole number of units",
+        );
+        state.read_available(out, Section::Records)
     }
 }

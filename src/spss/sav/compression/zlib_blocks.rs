@@ -246,37 +246,32 @@ impl<R: Read> DataUnitSource<R> for ZlibBlocks {
     /// every unit starts at a multiple of eight, so its boundaries land
     /// between units. Nothing in the format guarantees that of another
     /// writer, and the cost of not assuming it is this loop.
-    fn next_unit(&mut self, state: &mut ReaderState<R>) -> Result<Option<[u8; DATA_UNIT_LEN]>> {
-        let mut unit = [0_u8; DATA_UNIT_LEN];
-        let filled = self.fill_unit(state, &mut unit)?;
-        if filled == 0 {
-            return Ok(None);
-        }
-        if filled < DATA_UNIT_LEN {
-            let kind = FormatErrorKind::Truncated {
-                expected: DATA_UNIT_LEN as u64,
-                actual: filled as u64,
-            };
-            return Err(SavError::format(Section::Records, state.position(), kind));
-        }
-        Ok(Some(unit))
+    fn next_units(&mut self, state: &mut ReaderState<R>, out: &mut [u8]) -> Result<usize> {
+        debug_assert_eq!(
+            out.len() % DATA_UNIT_LEN,
+            0,
+            "the command stream is a whole number of units",
+        );
+        self.fill(state, out)
     }
 }
 
 impl ZlibBlocks {
-    fn fill_unit<R: Read>(
-        &mut self,
-        state: &mut ReaderState<R>,
-        unit: &mut [u8; DATA_UNIT_LEN],
-    ) -> Result<usize> {
+    /// Copies out of the inflated window, refilling across block
+    /// boundaries, until `out` is full or the block region ends.
+    ///
+    /// Reports the byte count rather than judging a short fill: the
+    /// stream continues across blocks, so "the window is empty" means
+    /// refill, and only running out of *region* means the data is over.
+    fn fill<R: Read>(&mut self, state: &mut ReaderState<R>, out: &mut [u8]) -> Result<usize> {
         let mut filled = 0;
-        while filled < DATA_UNIT_LEN {
+        while filled < out.len() {
             if self.output_position == self.output.len() && !self.advance(state)? {
                 break;
             }
             let available = &self.output[self.output_position..];
-            let take = available.len().min(DATA_UNIT_LEN - filled);
-            unit[filled..filled + take].copy_from_slice(&available[..take]);
+            let take = available.len().min(out.len() - filled);
+            out[filled..filled + take].copy_from_slice(&available[..take]);
             self.output_position += take;
             filled += take;
         }
@@ -355,8 +350,24 @@ mod tests {
             }
         }
 
+        /// Raw access to the new contract: how many bytes arrived.
+        fn fill(&mut self, out: &mut [u8]) -> Result<usize> {
+            self.blocks.next_units(&mut self.state, out)
+        }
+
+        /// One whole unit, or `None` at a clean end.
+        ///
+        /// Judging a *partial* fill is the decoder's job now, not this
+        /// type's, so this asserts partials do not reach it. The one test
+        /// that wants a partial calls [`fill`](Self::fill) directly.
         fn next(&mut self) -> Result<Option<[u8; DATA_UNIT_LEN]>> {
-            self.blocks.next_unit(&mut self.state)
+            let mut unit = [0_u8; DATA_UNIT_LEN];
+            let filled = self.fill(&mut unit)?;
+            match filled {
+                0 => Ok(None),
+                DATA_UNIT_LEN => Ok(Some(unit)),
+                other => panic!("partial unit of {other} bytes; test that through fill()"),
+            }
         }
 
         /// Every unit the section yields, stopping at a clean end.
@@ -408,23 +419,33 @@ mod tests {
         assert!(harness.next().expect("twice").is_none());
     }
 
-    /// A region whose bytes do not divide into whole units is truncated
-    /// — the command stream is units all the way down.
+    /// A region whose bytes do not divide into whole units stops
+    /// mid-unit, and this type reports that as a byte count rather than
+    /// as an error.
+    ///
+    /// Turning the shortfall into a truncation belongs to the decoder,
+    /// which is the only party that knows whether a short fill ended a
+    /// row cleanly or broke one — see `bytecode_decoder`'s
+    /// `a_verbatim_payload_cut_short_is_truncated`, which pins the
+    /// `Truncated { expected: 8, actual: 4 }` this used to assert.
     #[test]
-    fn a_trailing_partial_unit_is_truncated() {
+    fn a_trailing_partial_unit_is_reported_as_a_short_fill() {
         let mut harness = Harness::new(data_section(&[b"whole   ", b"half"]));
         assert_eq!(harness.next().expect("a unit"), Some(*b"whole   "));
-        let error = harness.next().expect_err("a partial unit must error");
-        match error {
-            SavError::Format(format) => assert_eq!(
-                format.kind(),
-                FormatErrorKind::Truncated {
-                    expected: 8,
-                    actual: 4,
-                },
-            ),
-            other => panic!("expected a format error, got {other:?}"),
-        }
+
+        let mut unit = [0_u8; DATA_UNIT_LEN];
+        assert_eq!(harness.fill(&mut unit).expect("a short fill"), 4);
+        assert_eq!(&unit[..4], b"half");
+    }
+
+    /// The point of the bulk contract: a run of units spanning several
+    /// blocks comes back in one call, not one call per unit.
+    #[test]
+    fn a_run_of_units_is_filled_in_one_call() {
+        let mut harness = Harness::new(data_section(&[b"first   ", b"second  ", b"third   "]));
+        let mut out = [0_u8; 3 * DATA_UNIT_LEN];
+        assert_eq!(harness.fill(&mut out).expect("a full run"), out.len());
+        assert_eq!(&out, b"first   second  third   ");
     }
 
     /// The self-referential position field is the guard against having
