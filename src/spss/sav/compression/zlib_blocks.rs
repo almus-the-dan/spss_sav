@@ -92,7 +92,13 @@ pub(crate) struct ZlibBlocks {
     /// How far into [`input`](Self::input) inflation has consumed.
     input_position: usize,
     /// The inflated window currently being handed out.
-    output: Vec<u8>,
+    ///
+    /// Full length always, since inflation writes into it rather than
+    /// appending to it; [`output_len`](Self::output_len) says how much
+    /// of it the last call actually filled.
+    output: Box<[u8]>,
+    /// How much of [`output`](Self::output) holds inflated bytes.
+    output_len: usize,
     /// How far into [`output`](Self::output) the next unit starts.
     output_position: usize,
     /// Blocks whose zlib stream has ended, for the cross-check against
@@ -110,9 +116,8 @@ impl ZlibBlocks {
             decompress: Box::new(Decompress::new(true)),
             input: Vec::new(),
             input_position: 0,
-            // Capacity is what bounds a single inflate call, so it has
-            // to exist before the first one rather than grow into place.
-            output: Vec::with_capacity(WINDOW_LEN),
+            output: vec![0; WINDOW_LEN].into_boxed_slice(),
+            output_len: 0,
             output_position: 0,
             blocks: 0,
             finished: false,
@@ -126,29 +131,31 @@ impl ZlibBlocks {
             let header = self.open(state)?;
             self.refill_input(state, header)?;
 
-            self.output.clear();
+            self.output_len = 0;
             self.output_position = 0;
-            let before = self.decompress.total_in();
+            let before_in = self.decompress.total_in();
+            let before_out = self.decompress.total_out();
             let status = self
                 .decompress
-                .decompress_vec(
+                .decompress(
                     &self.input[self.input_position..],
                     &mut self.output,
                     FlushDecompress::None,
                 )
                 .map_err(|_| corrupt(state))?;
-            // Read before any reset, which zeroes the counter.
-            let consumed = self.decompress.total_in() - before;
+            // Both read before any reset, which zeroes the counters.
+            let consumed = self.decompress.total_in() - before_in;
+            self.output_len = as_usize(self.decompress.total_out() - before_out);
             self.input_position += as_usize(consumed);
 
             if status == Status::StreamEnd {
                 self.end_block(state, header);
-            } else if consumed == 0 && self.output.is_empty() {
+            } else if consumed == 0 && self.output_len == 0 {
                 // The stream wants more input and there is none left in
                 // the region: the file stops mid-block.
                 return Err(corrupt(state));
             }
-            if !self.output.is_empty() {
+            if self.output_len != 0 {
                 return Ok(true);
             }
         }
@@ -266,10 +273,10 @@ impl ZlibBlocks {
     fn fill<R: Read>(&mut self, state: &mut ReaderState<R>, out: &mut [u8]) -> Result<usize> {
         let mut filled = 0;
         while filled < out.len() {
-            if self.output_position == self.output.len() && !self.advance(state)? {
+            if self.output_position == self.output_len && !self.advance(state)? {
                 break;
             }
-            let available = &self.output[self.output_position..];
+            let available = &self.output[self.output_position..self.output_len];
             let take = available.len().min(out.len() - filled);
             out[filled..filled + take].copy_from_slice(&available[..take]);
             self.output_position += take;
