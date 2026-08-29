@@ -34,9 +34,10 @@
 //! allocation. The window caps it instead, and the decoder above cannot
 //! tell the difference: it asks for eight bytes at a time either way.
 
+use std::fmt;
 use std::io::Read;
 
-use flate2::{Decompress, FlushDecompress, Status};
+use zlib_rs::{Inflate, InflateError, InflateFlush, Status};
 
 use crate::spss::sav::byte_order::ByteOrder;
 use crate::spss::sav::compression::data_unit_source::DataUnitSource;
@@ -51,6 +52,9 @@ use crate::spss::sav::segment_layout::DATA_UNIT_LEN;
 /// A window, not a block: see the module docs for why the file does not
 /// get to choose this number.
 const WINDOW_LEN: usize = 64 * 1_024;
+
+/// The 32 KiB LZ77 window every zlib stream SPSS writes uses.
+const WINDOW_BITS: u8 = 15;
 
 /// Compressed bytes read from the file per top-up.
 const INPUT_CHUNK_LEN: usize = 16 * 1_024;
@@ -73,15 +77,7 @@ pub(crate) struct ZlibBlocks {
     header: Option<ZsavHeader>,
     /// Inflate state for the block currently being read. Reset at each
     /// block boundary, which is the only thing a boundary means here.
-    ///
-    /// Boxed because the `zlib-rs` backend keeps its state inline, at
-    /// 144 bytes against `miniz_oxide`'s 24. Held directly, that made
-    /// `RowSource`'s zlib variant an order of magnitude larger than its
-    /// bytecode one, so every reader paid the difference whichever
-    /// compression it opened. One pointer hop per refill is free next to
-    /// the inflate call it guards, and this struct already holds its two
-    /// buffers on the heap.
-    decompress: Box<Decompress>,
+    decompress: InflateState,
     /// Compressed bytes read ahead of what the current block consumed.
     ///
     /// A block's compressed length is only recorded in the trailer, so
@@ -108,15 +104,77 @@ pub(crate) struct ZlibBlocks {
     finished: bool,
 }
 
+/// Owns the inflate state, fixing the settings a ZSAV block stream
+/// never varies and carrying the [`Debug`] that `zlib-rs` does not
+/// write and this crate's lints require.
+///
+/// Boxed because `zlib-rs` keeps its state inline, at 144 bytes. Held
+/// directly, that made `RowSource`'s zlib variant an order of magnitude
+/// larger than its bytecode one, so every reader paid the difference
+/// whichever compression it opened. One pointer hop per refill is free
+/// next to the inflate call it guards, and `ZlibBlocks` already holds
+/// its two buffers on the heap.
+struct InflateState(Box<Inflate>);
+
+impl InflateState {
+    /// Opens a state expecting the zlib header every ZSAV block carries.
+    pub fn new() -> Self {
+        Self(Box::new(Inflate::new(true, WINDOW_BITS)))
+    }
+
+    /// Compressed bytes consumed since the last [`reset`](Self::reset).
+    pub fn total_in(&self) -> u64 {
+        self.0.total_in()
+    }
+
+    /// Inflated bytes produced since the last [`reset`](Self::reset).
+    pub fn total_out(&self) -> u64 {
+        self.0.total_out()
+    }
+
+    /// Inflates as much of `input` as `output` has room for.
+    ///
+    /// `NoFlush` because the caller wants whatever a full window's worth
+    /// of input yields and will call again; a block's end announces
+    /// itself as [`Status::StreamEnd`] rather than being asked for.
+    ///
+    /// Spelled out rather than the crate's one-argument `Result`, since
+    /// what fails here is inflation, not a read: `ZlibBlocks` is what
+    /// knows the file position that turns it into a [`SavError`].
+    pub fn decompress(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> std::result::Result<Status, InflateError> {
+        self.0.decompress(input, output, InflateFlush::NoFlush)
+    }
+
+    /// Starts the next block's stream, zeroing the byte counters.
+    pub fn reset(&mut self) {
+        self.0.reset(true);
+    }
+}
+
+impl fmt::Debug for InflateState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inflate")
+            .field("total_in", &self.total_in())
+            .field("total_out", &self.total_out())
+            .finish()
+    }
+}
+
 impl ZlibBlocks {
     pub fn new(byte_order: ByteOrder) -> Self {
+        let decompress = InflateState::new();
+        let output = vec![0; WINDOW_LEN].into_boxed_slice();
         Self {
             byte_order,
             header: None,
-            decompress: Box::new(Decompress::new(true)),
+            decompress,
             input: Vec::new(),
             input_position: 0,
-            output: vec![0; WINDOW_LEN].into_boxed_slice(),
+            output,
             output_len: 0,
             output_position: 0,
             blocks: 0,
@@ -137,11 +195,7 @@ impl ZlibBlocks {
             let before_out = self.decompress.total_out();
             let status = self
                 .decompress
-                .decompress(
-                    &self.input[self.input_position..],
-                    &mut self.output,
-                    FlushDecompress::None,
-                )
+                .decompress(&self.input[self.input_position..], &mut self.output)
                 .map_err(|_| corrupt(state))?;
             // Both read before any reset, which zeroes the counters.
             let consumed = self.decompress.total_in() - before_in;
@@ -227,7 +281,7 @@ impl ZlibBlocks {
     /// region is left.
     fn end_block<R: Read>(&mut self, state: &ReaderState<R>, header: ZsavHeader) {
         self.blocks += 1;
-        self.decompress.reset(true);
+        self.decompress.reset();
         let region_left = header.trailer_position() > state.position();
         let buffered_left = self.input_position < self.input.len();
         self.finished = !region_left && !buffered_left;
@@ -297,19 +351,21 @@ fn as_usize(value: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Write};
+    use std::io::Cursor;
 
-    use flate2::Compression;
-    use flate2::write::ZlibEncoder;
+    use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
 
     use super::*;
     use crate::spss::sav::record_format::{ZTRAILER_ENTRY_LEN, ZTRAILER_HEADER_LEN};
     use crate::spss::sav::sav_error::Field;
 
     fn deflate(bytes: &[u8]) -> Vec<u8> {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(bytes).expect("deflate");
-        encoder.finish().expect("finish the stream")
+        let mut out = vec![0; compress_bound(bytes.len())];
+        let (written, code) = compress_slice(&mut out, bytes, DeflateConfig::default());
+        assert_eq!(code, ReturnCode::Ok, "deflate");
+        let len = written.len();
+        out.truncate(len);
+        out
     }
 
     /// A whole ZSAV data section: the header, each block deflated into

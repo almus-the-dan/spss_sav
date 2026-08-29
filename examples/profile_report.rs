@@ -18,12 +18,14 @@
 //!     `profile_report --input <profile.json|profile.json.gz> [--top <N>]`
 
 use clap::Parser;
-use flate2::read::GzDecoder;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 #[derive(Parser)]
 #[command(about = "Parse a samply profile and report top functions by inclusive/self time")]
@@ -42,7 +44,7 @@ struct Cli {
     /// Off by default because our own functions are what we can change.
     /// Turn it on when a frame of ours has high inclusive time and low
     /// self time -- that gap is somebody else's code, and this is how to
-    /// see whose. The zlib inside `flate2` and the transcoding inside
+    /// see whose. The inflate inside `zlib-rs` and the transcoding inside
     /// `encoding_rs` are both only visible this way.
     #[arg(long)]
     all_symbols: bool,
@@ -65,46 +67,103 @@ enum SortKey {
     SelfTime,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    match run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("profile_report: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let json = read_profile(&cli.input);
-    let profile: Value = serde_json::from_str(&json).expect("Failed to parse profile JSON");
+fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
+    let json = read_profile(&cli.input)?;
+    let profile: Value = serde_json::from_str(&json)?;
     let symbol_map = load_sidecar_symbols(&cli.input);
 
     print_top_functions(&profile, &symbol_map, cli.top, cli.all_symbols, cli.sort);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // File I/O
 // ---------------------------------------------------------------------------
 
-fn read_profile(path: &Path) -> String {
-    let file = File::open(path).expect("Failed to open profile file");
-    let mut reader = BufReader::new(file);
+fn read_profile(path: &Path) -> Result<String, Box<dyn Error>> {
+    let mut reader = BufReader::new(open(path)?);
 
     let is_gzip = path.extension().is_some_and(|ext| ext == "gz") || {
         let mut magic = [0u8; 2];
         if reader.read_exact(&mut magic).is_ok() {
-            let file = File::open(path).expect("Failed to reopen profile file");
-            reader = BufReader::new(file);
+            reader = BufReader::new(open(path)?);
             magic == [0x1f, 0x8b]
         } else {
             false
         }
     };
 
-    let mut json = String::new();
     if is_gzip {
-        GzDecoder::new(reader)
-            .read_to_string(&mut json)
-            .expect("Failed to decompress gzip profile");
-    } else {
-        reader
-            .read_to_string(&mut json)
-            .expect("Failed to read profile file");
+        let mut compressed = Vec::new();
+        reader.read_to_end(&mut compressed)?;
+        return gunzip(&compressed);
     }
-    json
+
+    let mut json = String::new();
+    reader.read_to_string(&mut json)?;
+    Ok(json)
+}
+
+/// Opens a file, naming it in the error when that fails.
+///
+/// `io::Error` alone says "No such file or directory" without saying
+/// which, and the path is the whole of what the reader needs to fix it.
+fn open(path: &Path) -> Result<File, String> {
+    File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))
+}
+
+/// Inflates a whole gzip member into a string.
+///
+/// `window_bits` of `16 + 15` is what selects the gzip header over
+/// zlib's; the loop grows the output because a gzip member does not say
+/// how big it inflates to until its trailer.
+fn gunzip(compressed: &[u8]) -> Result<String, Box<dyn Error>> {
+    const CHUNK: usize = 1 << 20;
+    const TOO_LARGE: &str = "gzip profile inflates past what this platform can address";
+
+    let mut inflate = Inflate::new(true, 16 + 15);
+    let mut out: Vec<u8> = Vec::with_capacity(compressed.len() * 4);
+    let mut consumed = 0;
+    loop {
+        let filled = out.len();
+        out.resize(filled + CHUNK, 0);
+        let before_in = inflate.total_in();
+        let before_out = inflate.total_out();
+        let status = inflate
+            .decompress(
+                &compressed[consumed..],
+                &mut out[filled..],
+                InflateFlush::NoFlush,
+            )
+            .map_err(|error| format!("gzip profile is corrupt: {}", error.as_str()))?;
+        let read = inflate.total_in() - before_in;
+        let written = inflate.total_out() - before_out;
+        consumed += usize::try_from(read).map_err(|_| TOO_LARGE)?;
+        let produced = usize::try_from(written).map_err(|_| TOO_LARGE)?;
+        out.truncate(filled + produced);
+        match status {
+            Status::StreamEnd => break,
+            // No output and no input left means the member wants bytes
+            // the file does not have.
+            _ if produced == 0 && consumed == compressed.len() => {
+                return Err("gzip profile ends mid-stream".into());
+            }
+            _ => {}
+        }
+    }
+    let json = String::from_utf8(out).map_err(|_| "profile is not valid UTF-8")?;
+    Ok(json)
 }
 
 // ---------------------------------------------------------------------------
@@ -262,9 +321,10 @@ fn print_top_functions(
     all_symbols: bool,
     sort: SortKey,
 ) {
-    let threads = profile["threads"]
-        .as_array()
-        .expect("missing threads array");
+    let Some(threads) = profile["threads"].as_array() else {
+        println!("No threads found in profile.");
+        return;
+    };
 
     let shared_tables = try_shared_tables(profile);
 
@@ -281,14 +341,13 @@ fn print_top_functions(
         let weights = thread["samples"]["weight"].as_array();
 
         let per_thread_tables = if shared_tables.is_none() {
-            Some(tables_from(thread))
+            tables_from(thread)
         } else {
             None
         };
-        let tables = shared_tables
-            .as_ref()
-            .or(per_thread_tables.as_ref())
-            .unwrap();
+        let Some(tables) = shared_tables.as_ref().or(per_thread_tables.as_ref()) else {
+            continue;
+        };
 
         for (i, stack_val) in stacks.iter().enumerate() {
             let Some(stack_idx) = stack_val.as_u64() else {
@@ -376,30 +435,21 @@ fn print_top_functions(
 
 /// Try to build tables from the top-level `shared` key (format v60+).
 fn try_shared_tables(profile: &Value) -> Option<Tables<'_>> {
-    let shared = profile.get("shared")?;
-    Some(tables_from(shared))
+    tables_from(profile.get("shared")?)
 }
 
 /// Build tables from a JSON object that contains stringArray, funcTable, etc.
-/// Works for both a per-thread object (v49) and the shared object (v60+).
-fn tables_from(source: &Value) -> Tables<'_> {
-    Tables {
-        string_array: source["stringArray"]
-            .as_array()
-            .expect("missing stringArray"),
-        func_name_indices: source["funcTable"]["name"]
-            .as_array()
-            .expect("missing funcTable.name"),
-        frame_func_indices: source["frameTable"]["func"]
-            .as_array()
-            .expect("missing frameTable.func"),
-        stack_frame_indices: source["stackTable"]["frame"]
-            .as_array()
-            .expect("missing stackTable.frame"),
-        stack_prefix: source["stackTable"]["prefix"]
-            .as_array()
-            .expect("missing stackTable.prefix"),
-    }
+/// Works for both a per-thread object (v49) and the shared object (v60+);
+/// `None` when the object carries none of them, which is how a thread
+/// that keeps its tables elsewhere is skipped rather than fatal.
+fn tables_from(source: &Value) -> Option<Tables<'_>> {
+    Some(Tables {
+        string_array: source["stringArray"].as_array()?,
+        func_name_indices: source["funcTable"]["name"].as_array()?,
+        frame_func_indices: source["frameTable"]["func"].as_array()?,
+        stack_frame_indices: source["stackTable"]["frame"].as_array()?,
+        stack_prefix: source["stackTable"]["prefix"].as_array()?,
+    })
 }
 
 /// Returns true if the function name looks like it belongs to this crate.

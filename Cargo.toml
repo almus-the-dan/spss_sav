@@ -22,11 +22,11 @@ categories = ["parser-implementations", "encoding", "science"]
 caseless = "0.2.2"
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 encoding_rs = "0.8.35"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ibm_hfp = "0.1.0"
 tokio = { version = "1", features = ["io-util", "fs"], optional = true }
 unicode-normalization = "0.1.25"
 vax-floating = "0.2.0"
+zlib-rs = { version = "0.6.7", default-features = false, features = ["std", "rust-allocator"] }
 
 [dev-dependencies]
 clap = { version = "4", features = ["derive"] }

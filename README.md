@@ -198,7 +198,7 @@ let reader = SavReaderBuilder::new()
 
 **Compression.** All three schemes a `.sav` or `.zsav` file can use: uncompressed, SAV bytecode compression (every command byte, including the row-cut and space-padding cases), and ZSAV zlib block compression across block boundaries.
 
-ZSAV inflates through [flate2](https://docs.rs/flate2) on its [zlib-rs](https://docs.rs/zlib-rs) backend rather than the default `miniz_oxide`. Inflate is roughly half the work of reading a ZSAV file, and the swap measured **29% more rows per second** on a million-row file — 1.92M to 2.48M, across seven interleaved A/B pairs holding between +28.7% and +31.1%. `zlib-rs` is pure Rust, so this costs no C toolchain, and `default-features = false` keeps the unused backend out of the build: the dependency tree gets *smaller*, since `miniz_oxide` and `crc32fast` both drop out.
+ZSAV inflates through [zlib-rs](https://docs.rs/zlib-rs) directly. Inflate is roughly half the work of reading a ZSAV file, and moving to `zlib-rs` from `miniz_oxide` measured **29% more rows per second** on a million-row file — 1.92M to 2.48M, across seven interleaved A/B pairs holding between +28.7% and +31.1%. `zlib-rs` is pure Rust, so this costs no C toolchain, and it is the only compression dependency the crate has: no wrapper crate in between, and no second backend compiled and unused.
 
 **Floating point.** Four on-disk representations: IEEE 754, IBM hexadecimal floating point, and VAX D_float and G_float, each with its own canonical missing-value sentinel triple. Byte order is detected from the header and carried alongside the format, so an `f64` has exactly one conversion path.
 
